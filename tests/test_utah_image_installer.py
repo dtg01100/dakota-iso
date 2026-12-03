@@ -942,6 +942,80 @@ class InstalledSystemCheckTests(unittest.TestCase):
         self.assertIn(("utah-image-installer.yml", "e2e"), jobs)
 
 
+class FastfetchCheckTests(unittest.TestCase):
+    """check_fastfetch: a blanked frame is woken, and a terminal that never maps is relaunched."""
+
+    FLAT = b"P6\n4 4\n255\n" + bytes(48)
+    DRAWN = b"P6\n4 4\n255\n" + bytes((i * 37) % 256 for i in range(48))
+
+    def run_check(self, frames, ocr):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        h = object.__new__(raw_e2e.Harness)
+        h.shots, h.evidence, h.debug = d / "screenshots", d / "evidence", d / "debug"
+        for p in (h.shots, h.evidence, h.debug):
+            p.mkdir()
+        h.manifest = []
+        h.ssh = mock.Mock(return_value="")
+        h.key = mock.Mock()
+        h.dismiss_welcome_dialog = mock.Mock()
+        h.debug_shot = mock.Mock()
+        h.user_runner = mock.Mock(return_value=mock.Mock(return_value=""))
+        frames = iter(frames)
+
+        def screendump(path):
+            ppm = path.with_suffix(".ppm")
+            ppm.write_bytes(next(frames))
+            return ppm
+
+        def to_png(ppm, png):
+            png.write_bytes(b"PNG" + ppm.read_bytes())
+
+        h.screendump, h.to_png = screendump, to_png
+        reads = []
+        real = subprocess.run
+
+        def fake_run(cmd, *a, **kw):
+            if cmd and cmd[0] == "tesseract":
+                reads.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout=ocr(len(reads)), stderr="")
+            return real(cmd, *a, **kw)
+
+        with mock.patch.object(raw_e2e.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(raw_e2e.time, "sleep", lambda s: None):
+            problems = h.check_fastfetch("first boot", "14-first-boot")
+        return problems, h
+
+    def test_a_blank_frame_is_woken_and_read_again(self):
+        # Run 47115258018: the last frame of the check was the blanked screen.
+        problems, h = self.run_check([self.FLAT, self.DRAWN], lambda n: (
+            "UTAH-E2E-FASTFETCH\nLinux 7.3.5-200.1.utah1.fc44.x86_64\nGNOME 51.1\n"))
+        self.assertEqual(problems, [])
+        h.key.assert_called_once_with("shift")
+
+    def test_the_installed_session_does_not_blank_or_show_the_welcome_dialog(self):
+        h = object.__new__(raw_e2e.Harness)
+        run = mock.Mock(return_value="")
+        h.user_runner = mock.Mock(return_value=run)
+        h.prepare_session("first boot")
+        command = run.call_args.args[0]
+        self.assertIn("org.gnome.desktop.session idle-delay 0", command)
+        self.assertIn("org.gnome.desktop.screensaver lock-enabled false", command)
+        self.assertIn("org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type nothing", command)
+        self.assertIn("org.gnome.shell welcome-dialog-last-shown-version", command)
+
+    def test_a_terminal_that_never_maps_is_relaunched_once(self):
+        # Runs 45849585102 and 47115258018: nothing was ever read although the desktop was up.
+        problems, h = self.run_check([self.DRAWN] * 24, lambda n: "")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("fastfetch output was not visible", problems[0])
+        launches = [c.args[1] for c in h.ssh.call_args_list if "systemd-run" in c.args[1]]
+        self.assertEqual(len(launches), 2)
+        stops = [c.args[1] for c in h.ssh.call_args_list if "systemctl" in c.args[1] and " stop " in c.args[1]]
+        self.assertEqual(len(stops), 2)
+        h.debug_shot.assert_called_once_with("fastfetch-first-boot")
+
+
 class MirrorTests(unittest.TestCase):
     """image-installer/utah/ is a byte-identical copy of projectbluefin/utah; it changes only by resync."""
 

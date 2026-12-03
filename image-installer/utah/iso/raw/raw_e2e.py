@@ -174,6 +174,24 @@ GRUB_WAIT = 180
 GRUB_MIN_COLORS = 2
 # fastfetch-ocr-match.sh needs fastfetch's body and this sentinel.
 FASTFETCH_CMD = "fastfetch && echo UTAH-E2E-FASTFETCH"
+# The installed session blanks (and then locks) after GNOME's five-minute idle
+# timeout; the installed-system checks run longer than that, and a blanked
+# frame is flat black, which no OCR can read (run 47115258018 read a healthy
+# desktop for four minutes and then screenshotted the blanked screen).
+# utah-live-setup writes the same policy for the live session as a dconf
+# profile; the installed session had nothing, so set it for the test user.
+SESSION_AWAKE = ("gsettings set org.gnome.desktop.session idle-delay 0; "
+                 "gsettings set org.gnome.desktop.screensaver lock-enabled false; "
+                 "gsettings set org.gnome.desktop.screensaver idle-activation-enabled false; "
+                 "gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type nothing; "
+                 "gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type nothing")
+# GNOME Shell's first-login "Welcome to GNOME" dialog opens at
+# startup-complete, which can land after welcome_dialog_gone has run and then
+# dims the desktop over the fastfetch terminal (runs 45849585102 and
+# 46268191254). utah-live-setup disables it for the live session with the same
+# key; the dismissal in check_fastfetch stays as the fallback for an image
+# that shows it anyway.
+WELCOME_DIALOG_OFF = "gsettings set org.gnome.shell welcome-dialog-last-shown-version 999"
 # /efi exists and neither EFI mount unit failed (#1330).
 EFI_CHECK = ('test -d /efi && for unit in efi.automount efi.mount; do '
              'load=$(systemctl show "$unit" -p LoadState --value) && '
@@ -2036,18 +2054,30 @@ class Harness:
 
     def check_fastfetch(self, phase, prefix):
         """A terminal on the desktop running fastfetch, read back by tesseract
-        (fastfetch-ocr-match.sh), and a frame that differs from the clean desktop's."""
+        (fastfetch-ocr-match.sh), and a frame that differs from the clean desktop's.
+
+        A flat (blanked) frame is woken with a key before it is read, and the
+        terminal is relaunched once a minute in: a VTE window occasionally does
+        not map on an otherwise healthy desktop (runs 45849585102 and
+        47115258018), and a fresh unit gives it another chance."""
         label = f"{prefix}-fastfetch"
         unit = f"utah-e2e-term-{label}"
         png = self.shots / f"{label}.png"
         transcript = self.evidence / f"fastfetch-ocr-{slug(phase)}.txt"
-        self.ssh("root", f"systemd-run --machine={USER}@.host --user --collect --unit={unit} "
-                         f"python3 /var/tmp/vte_term.py fastfetch {shlex.quote(FASTFETCH_CMD)}", check=False)
+        self.launch_terminal(unit, "fastfetch", FASTFETCH_CMD)
+        relaunched = False
         seen = False
         try:
             time.sleep(15)
-            for _ in range(24):
-                self.to_png(self.screendump(png), png)
+            for attempt in range(24):
+                ppm = self.screendump(png)
+                if not drawn(ppm):
+                    # A blanked screen (idle, DPMS) is flat black; any key wakes it.
+                    log("  fastfetch: frame is blank; waking the session")
+                    self.key("shift")
+                    time.sleep(3)
+                    ppm = self.screendump(png)
+                self.to_png(ppm, png)
                 # tesseract reads identical pixels differently between runs (#375): re-read before a new shot.
                 for _ in range(3):
                     ocr = subprocess.run(["tesseract", str(png), "stdout"], capture_output=True, text=True).stdout
@@ -2059,13 +2089,31 @@ class Harness:
                     break
                 if welcome_dialog_showing(ocr):
                     self.dismiss_welcome_dialog(png)
+                elif not relaunched and attempt >= 6:
+                    # A minute in with nothing read: the window did not map. Replace the unit.
+                    log("  fastfetch: relaunching the terminal")
+                    self.stop_terminal(unit)
+                    self.launch_terminal(unit, "fastfetch", FASTFETCH_CMD)
+                    relaunched = True
                 time.sleep(5)
         finally:
             if png.exists():
                 self.manifest.append({"file": png.name, "stage": label,
                                       "proves": f"{phase}: fastfetch in a terminal on the desktop, read back by OCR"})
                 self.write_manifest()
-            self.ssh("root", f"systemctl --machine={USER}@.host --user stop {unit}", check=False)
+            if not seen:
+                # The next failure must explain itself: what the unit was and
+                # what the session logged while its window should have shown.
+                self.debug_shot(f"fastfetch-{slug(phase)}")
+                try:
+                    self.save(f"fastfetch-unit-{slug(phase)}.txt", self.ssh(
+                        "root", f"systemctl --machine={USER}@.host --user show {unit} --no-pager "
+                                "-p ActiveState -p SubState -p Result -p ExecMainStatus", check=False)
+                        + "\n== session journal\n"
+                        + self.user_runner(USER)("journalctl --user -b --no-pager -o short-monotonic -n 80 2>&1"))
+                except (Fail, subprocess.TimeoutExpired) as e:
+                    log(f"  fastfetch diagnostics: {e}")
+            self.stop_terminal(unit)
         problems = [] if seen else [f"fastfetch output was not visible in {png.name} (evidence/{transcript.name})"]
         desktop = self.shots / f"{prefix}-desktop.png"
         if desktop.exists() and png.exists() and desktop.read_bytes() == png.read_bytes():
@@ -2272,7 +2320,17 @@ class Harness:
                 return
             self.dismiss_welcome_dialog(png)
 
+    def prepare_session(self, phase):
+        """Keep the installed desktop readable for the whole stage: no idle
+        blanking, no first-login welcome dialog over the screenshots."""
+        run = self.user_runner(USER)
+        try:
+            run(f"{SESSION_AWAKE}; {WELCOME_DIALOG_OFF}")
+        except (Fail, subprocess.TimeoutExpired) as e:
+            log(f"  {phase}: session settings: {e}")
+
     def desktop_and_status(self, phase, prefix):
+        self.prepare_session(phase)
         self.check_no_startup_overview(phase, self.user_runner(USER))
         self.welcome_dialog_gone(prefix)
         self.close_overview()
@@ -2301,13 +2359,20 @@ class Harness:
         except (KeyError, TypeError, json.JSONDecodeError):
             raise Fail(f"{phase}: bootc status --json has no booted image digest")
 
-    def terminal_shot(self, prefix, name, title, cmd, proves):
-        unit = f"utah-e2e-term-{prefix}-{name}"
+    def launch_terminal(self, unit, title, cmd):
+        """Open the guest's VTE terminal as the test user, in a transient user unit."""
         self.ssh("root", f"systemd-run --machine={USER}@.host --user --collect --unit={unit} "
                          f"python3 /var/tmp/vte_term.py {shlex.quote(title)} {shlex.quote(cmd)}", check=False)
+
+    def stop_terminal(self, unit):
+        self.ssh("root", f"systemctl --machine={USER}@.host --user stop {unit}", check=False)
+
+    def terminal_shot(self, prefix, name, title, cmd, proves):
+        unit = f"utah-e2e-term-{prefix}-{name}"
+        self.launch_terminal(unit, title, cmd)
         time.sleep(15)
         self.shot(f"{prefix}-{name}", proves, True)
-        self.ssh("root", f"systemctl --machine={USER}@.host --user stop {unit}", check=False)
+        self.stop_terminal(unit)
 
     def check_flatpaks(self, phase, removed=None):
         """The baked Flatpaks are all there, except the one the user removed."""
