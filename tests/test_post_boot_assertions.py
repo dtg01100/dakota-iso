@@ -20,16 +20,6 @@ FISHERMAN_INSTALL = REPO / "scripts" / "fisherman-install.sh"
 JUSTFILE = REPO / "justfile"
 
 
-def _extract_luks_cmdline_regex(script_text: str) -> str:
-    """Pull the rd.luks grep -E pattern straight out of verify-post-install.sh
-    so the test exercises the actual pattern shipped, not a hand-copied one."""
-    match = re.search(
-        r"grep -qE '([^']*rd\\\.luks\\\.[^']+)'", script_text
-    )
-    assert match, "could not find the rd.luks grep -qE pattern in verify-post-install.sh"
-    return match.group(1)
-
-
 class TestVerifyPostInstallScript(unittest.TestCase):
     """Static checks on the new post-boot assertion script."""
 
@@ -55,16 +45,29 @@ class TestVerifyPostInstallScript(unittest.TestCase):
         self.assertIn("org.bootcinstaller", text, "missing installer Flatpak exclusion assertion (fisherman #1)")
         self.assertIn("/proc/cmdline", text, "missing LUKS cmdline assertion (common#385)")
 
-    def test_luks_cmdline_regex_matches_uuid_and_name_forms(self):
-        """The regex must accept both rd.luks.uuid= and rd.luks.name= forms,
-        and reject cmdlines that carry neither (the common#385 regression)."""
-        pattern = _extract_luks_cmdline_regex(VERIFY_SCRIPT.read_text())
+    def _check_luks(self, cmdline: str, stdin: str = "") -> int:
+        """Invoke the shipped check_luks_uuid with `cmdline` as its argument."""
+        return subprocess.run(
+            ["bash", "-c", 'source "$0" && check_luks_uuid "$1"',
+             str(VERIFY_SCRIPT), cmdline],
+            input=stdin, capture_output=True, text=True,
+        ).returncode
 
+    def test_luks_check_accepts_uuid_and_name_forms(self):
+        """The shipped helper must accept rd.luks.uuid= and rd.luks.name=
+        UUID forms (the common#385 regression)."""
         good_cmdlines = [
             "root=/dev/mapper/luks-root rd.luks.uuid=1b4e28ba-2fa1-11d2-883f-b9a761bde3fb ro",
             "rd.luks.name=1b4e28ba-2fa1-11d2-883f-b9a761bde3fb=root ro quiet",
             "ro rd.luks.uuid=luks-1B4E28BA-2FA1-11D2-883F-B9A761BDE3FB",
         ]
+        for cmdline in good_cmdlines:
+            self.assertEqual(
+                self._check_luks(cmdline), 0,
+                f"expected LUKS cmdline to be accepted: {cmdline!r}",
+            )
+
+    def test_luks_check_rejects_non_uuid_cmdlines(self):
         bad_cmdlines = [
             "root=/dev/vda2 ro quiet splash",
             "console=ttyS0 rd.luks=1",  # no uuid/name key, must not match
@@ -73,24 +76,32 @@ class TestVerifyPostInstallScript(unittest.TestCase):
             "rd.luks.uuid=1b4e28ba-2fa1-11d2-883f-b9a761bde3fbXX ro",  # trailing junk
             "rd.luks.name=root=luks-root ro",  # name form without UUID
         ]
-
-        for cmdline in good_cmdlines:
-            result = subprocess.run(
-                ["bash", "-c", f"echo '{cmdline}' | grep -qE '{pattern}'"],
-            )
-            self.assertEqual(
-                result.returncode, 0,
-                f"expected LUKS cmdline regex to match: {cmdline!r}",
-            )
-
         for cmdline in bad_cmdlines:
-            result = subprocess.run(
-                ["bash", "-c", f"echo '{cmdline}' | grep -qE '{pattern}'"],
-            )
             self.assertNotEqual(
-                result.returncode, 0,
-                f"expected LUKS cmdline regex to NOT match: {cmdline!r}",
+                self._check_luks(cmdline), 0,
+                f"expected LUKS cmdline to be rejected: {cmdline!r}",
             )
+
+    def test_luks_check_reads_the_cmdline_argument_not_stdin(self):
+        """Regression guard for ca7a087: dropping the here-string made grep
+        read the caller's stdin, so a valid argument failed on an empty stdin
+        and an invalid argument could pass when stdin carried LUKS tokens."""
+        self.assertEqual(
+            self._check_luks(
+                "root=/dev/mapper/luks-root rd.luks.uuid=1b4e28ba-2fa1-11d2-883f-b9a761bde3fb ro",
+                stdin="",
+            ),
+            0,
+            "valid cmdline argument must pass even with empty stdin",
+        )
+        self.assertNotEqual(
+            self._check_luks(
+                "root=/dev/vda2 ro quiet splash",
+                stdin="rd.luks.uuid=1b4e28ba-2fa1-11d2-883f-b9a761bde3fb\n",
+            ),
+            0,
+            "invalid cmdline argument must fail even when stdin carries a LUKS UUID",
+        )
 
     def test_flatpak_assertion_fails_on_command_error_or_leak(self):
         """flatpak list failing must not pass vacuously, and presence of
